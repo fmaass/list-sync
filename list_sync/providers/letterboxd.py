@@ -153,7 +153,16 @@ def _fetch_film_page(slug: str) -> Tuple[int, Optional[str]]:
     raise _TransientFetchError(msg)
 
 
+UNRESOLVED_NO_ID = "no TMDB id on the Letterboxd film page"
+UNRESOLVED_FETCH_FAILED = "Letterboxd film page could not be fetched"
+
+
 def resolve_tmdb(slug: str) -> Optional[Tuple[str, str]]:
+    """Resolve a Letterboxd film slug to (tmdb_id, media_type); see _resolve_tmdb_with_reason."""
+    return _resolve_tmdb_with_reason(slug)[0]
+
+
+def _resolve_tmdb_with_reason(slug: str) -> Tuple[Optional[Tuple[str, str]], Optional[str]]:
     """
     Resolve a Letterboxd film slug to (tmdb_id, media_type), cached per slug.
 
@@ -163,48 +172,50 @@ def resolve_tmdb(slug: str) -> Optional[Tuple[str, str]]:
     """
     cached = _TMDB_CACHE.get(slug)
     if cached is not None and _now() - cached[0] < _TMDB_CACHE_TTL:
-        return cached[1]
+        return cached[1], (None if cached[1] else UNRESOLVED_NO_ID)
     try:
         status, html = _fetch_film_page(slug)
     except _TransientFetchError as e:
         logging.warning(f"Letterboxd film page for '{slug}' not fetched: {e}")
-        return None
+        return None, UNRESOLVED_FETCH_FAILED
     if status == 404:
         _TMDB_CACHE[slug] = (_now(), None)
-        return None
+        return None, UNRESOLVED_NO_ID
     if html is None:
-        return None
+        return None, UNRESOLVED_FETCH_FAILED
     result = parse_tmdb_from_film_page(html)
     if result is None and not _is_film_page(html):
         logging.warning(f"Letterboxd page for '{slug}' does not look like a film page, not caching")
-        return None
+        return None, UNRESOLVED_FETCH_FAILED
     _TMDB_CACHE[slug] = (_now(), result)
-    return result
+    return result, (None if result else UNRESOLVED_NO_ID)
 
 
 def _attach_tmdb_ids(media_items: List[Dict[str, Any]]) -> None:
     """
     Add tmdb_id (string) and media_type to each item from its film page.
 
-    An item whose id cannot be resolved keeps its title/year shape unchanged.
+    An item whose id cannot be resolved keeps its title/year shape but is marked
+    letterboxd_unresolved=<reason>, so process_media_item skips it instead of
+    guessing the film by title.
     """
     resolved = 0
     for item in media_items:
         check_and_raise_if_cancelled()
         slug = item.get("slug")
-        if not slug:
-            logging.warning(f"Letterboxd item '{item.get('title')}' has no slug, cannot resolve TMDB id")
-            continue
-        try:
-            found = resolve_tmdb(slug)
-        except SyncCancelledException:
-            raise
-        except Exception as e:
-            # Resolution is an enrichment: it must never cost the already-fetched list.
-            logging.warning(f"TMDB id resolution failed for Letterboxd film '{slug}': {type(e).__name__}: {e}")
-            found = None
+        found, reason = None, UNRESOLVED_NO_ID
+        if slug:
+            try:
+                found, reason = _resolve_tmdb_with_reason(slug)
+            except SyncCancelledException:
+                raise
+            except Exception as e:
+                # Resolution must never cost the already-fetched list.
+                logging.warning(f"TMDB id resolution failed for Letterboxd film '{slug}': {type(e).__name__}: {e}")
+                found, reason = None, UNRESOLVED_FETCH_FAILED
         if not found:
-            logging.warning(f"No TMDB id resolved for Letterboxd film '{slug}', keeping title/year match")
+            item["letterboxd_unresolved"] = reason
+            logging.warning(f"No TMDB id resolved for Letterboxd film '{slug}' ({reason}); it will not be title-matched")
             continue
         item["tmdb_id"], item["media_type"] = found
         # Lets process_media_item refuse a title fallback when Seerr does not know this id.

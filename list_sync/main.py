@@ -431,12 +431,16 @@ def fetch_media_from_lists(list_ids: List[Dict[str, str]], is_single_list: bool 
                     existing_item['_source_lists'].append(list_info)
         # Fallback to title + year + media_type
         else:
-            if title_key not in seen_titles:
-                seen_titles[title_key] = item
+            # An unresolved Letterboxd item is skipped at processing time; merging it with another
+            # provider's entry would either skip that entry or title-match the Letterboxd one.
+            existing_item = next((seen for seen in seen_titles.get(title_key, [])
+                                  if bool(seen.get('letterboxd_unresolved')) == bool(item.get('letterboxd_unresolved'))),
+                                 None)
+            if existing_item is None:
+                seen_titles.setdefault(title_key, []).append(item)
                 item['_source_lists'] = [list_info]
                 unique_media.append(item)
             else:
-                existing_item = seen_titles[title_key]
                 _carry_tmdb_guard(existing_item, item)
                 if '_source_lists' not in existing_item:
                     existing_item['_source_lists'] = []
@@ -623,6 +627,14 @@ def process_media_item(item: Dict[str, Any], overseerr_client: OverseerrClient, 
         # A Letterboxd film page names the exact TMDB entry; if Seerr does not know that id, a title
         # search would most likely request a different film. Nothing is saved on either branch: the
         # item keeps whatever row and list memberships it already has.
+        unresolved_reason = item.get('letterboxd_unresolved')
+        if unresolved_reason and not search_result:
+            lists = [f"{l['type']}:{l['id']}" for l in get_source_lists_from_item(item, list_type, list_id)]
+            logging.warning(f"⏭️  SKIPPED: '{title}' ({year}) slug={item.get('slug')} lists={lists} - "
+                            f"{unresolved_reason}; not title-matched, nothing saved")
+            result["status"] = "not_found"
+            result["error_message"] = f"Letterboxd: {unresolved_reason}"
+            return result
         if letterboxd_id and not search_result:
             lists = [f"{l['type']}:{l['id']}" for l in get_source_lists_from_item(item, list_type, list_id)]
             if lookup_outcome == "error":

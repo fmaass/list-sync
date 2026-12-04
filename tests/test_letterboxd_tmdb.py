@@ -161,7 +161,7 @@ def test_unresolved_item_is_kept_unchanged_with_warning(monkeypatch, caplog, slu
     items = [item]
     with caplog.at_level(logging.WARNING):
         lb._attach_tmdb_ids(items)
-    assert items == [before]
+    assert items == [{**before, "letterboxd_unresolved": lb.UNRESOLVED_NO_ID}]
     assert any(r.levelno == logging.WARNING and slug in r.getMessage() for r in caplog.records)
 
 
@@ -179,7 +179,7 @@ def test_item_without_slug_is_kept(monkeypatch):
     item = lb_item(None)
     before = dict(item)
     lb._attach_tmdb_ids([item])
-    assert item == before
+    assert item == {**before, "letterboxd_unresolved": lb.UNRESOLVED_NO_ID}
     assert http.calls == []
 
 
@@ -243,7 +243,7 @@ def test_gives_up_after_bounded_retries_and_does_not_cache(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         lb._attach_tmdb_ids(items)
     assert len(http.calls) == lb._MAX_ATTEMPTS
-    assert items == [before]
+    assert items == [{**before, "letterboxd_unresolved": lb.UNRESOLVED_FETCH_FAILED}]
     assert any("wake-up-dead-man" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
     assert "wake-up-dead-man" not in lb._TMDB_CACHE
 
@@ -391,6 +391,10 @@ class FakeSeerr:
         self.requests.append(media_id)
         return "success"
 
+    def request_tv_series(self, media_id, number_of_seasons, is_4k=False, requester_user_id=None):
+        self.requests.append(media_id)
+        return "success"
+
 
 @pytest.fixture
 def seerr_env(monkeypatch):
@@ -507,9 +511,9 @@ def test_unexpected_resolver_error_keeps_the_list(monkeypatch, caplog):
     def broken(slug):
         raise RuntimeError(slug)
 
-    monkeypatch.setattr(lb, "resolve_tmdb", broken)
+    monkeypatch.setattr(lb, "_resolve_tmdb_with_reason", broken)
     items = [lb_item("wake-up-dead-man"), lb_item("other")]
-    before = [dict(i) for i in items]
+    before = [{**i, "letterboxd_unresolved": lb.UNRESOLVED_FETCH_FAILED} for i in items]
     with caplog.at_level(logging.WARNING):
         lb._attach_tmdb_ids(items)
     assert items == before
@@ -770,3 +774,71 @@ def test_blocked_letterboxd_film_persists_like_main_title_path(monkeypatch, temp
     assert lb[0] == "blocked"
     assert lb[1] == [("Wake Up Dead Man: A Knives Out Mystery", "movie", None, None, "blocked", 2025, 812583,
                       "letterboxd", "a/b")]
+
+
+# --- unresolved Letterboxd items are never title-matched ---------------------------
+
+LB_UNRESOLVED = {"title": "The Plot Against America", "media_type": "movie", "year": 2020,
+                 "film_id": "9", "slug": "the-plot-against-america"}
+MDBLIST_TV = {"title": "The Plot Against America", "media_type": "tv", "year": 2020}
+MDBLIST_MOVIE = {"title": "The Plot Against America", "media_type": "movie", "year": 2020}
+
+
+def unresolved_via_provider(monkeypatch, outcomes):
+    install_http(monkeypatch, outcomes)
+    items = [dict(LB_UNRESOLVED)]
+    lb._attach_tmdb_ids(items)
+    return items[0]
+
+
+@pytest.mark.parametrize(("outcomes", "reason"), [
+    ([FakeResponse(200, "<html><body class='film' data-tmdb-type='movie' data-tmdb-id=''>"
+                        "<a href='https://www.themoviedb.org/tv/1/' data-track-action='TMDB'>TMDB</a></body></html>")],
+     "no TMDB id on the Letterboxd film page"),
+    ([FakeResponse(503)] * 4, "could not be fetched"),
+])
+@pytest.mark.usefixtures("seerr_env")
+def test_unresolved_letterboxd_item_is_skipped_not_title_matched(monkeypatch, temp_db, caplog, outcomes, reason):
+    item = unresolved_via_provider(monkeypatch, outcomes)
+    item.update({"_source_list_type": "letterboxd", "_source_list_id": "u/watchlist"})
+    seerr = FakeSeerr(by_id=None, by_title={"id": 999, "mediaType": "movie"})
+    before = table_dump(temp_db)
+    with caplog.at_level(logging.WARNING):
+        result = main.process_media_item(item, seerr, dry_run=False)
+    assert result["status"] == "not_found"
+    assert seerr.title_searches == []
+    assert seerr.requests == []
+    assert table_dump(temp_db) == before
+    assert any(reason in r.getMessage() and "the-plot-against-america" in r.getMessage()
+               and "letterboxd:u/watchlist" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+
+@pytest.mark.parametrize("other", [MDBLIST_TV, MDBLIST_MOVIE])
+@pytest.mark.parametrize("order", ["mdblist_first", "letterboxd_first"])
+@pytest.mark.usefixtures("seerr_env")
+def test_unresolved_letterboxd_item_does_not_swallow_other_provider_entry(monkeypatch, order, other):
+    lb_entry = dict(LB_UNRESOLVED, letterboxd_unresolved=lb.UNRESOLVED_NO_ID)
+    lists = [("mdblist", "m/l", [other]), ("letterboxd", "u/watchlist", [lb_entry])]
+    if order == "letterboxd_first":
+        lists.reverse()
+    media = fetch_with(monkeypatch, lists)
+    assert len(media) == 2
+    lb_item_ = next(m for m in media if m.get("letterboxd_unresolved"))
+    mdb_item = next(m for m in media if not m.get("letterboxd_unresolved"))
+    assert [s_["type"] for s_ in mdb_item["_source_lists"]] == ["mdblist"]
+    mdb_seerr = FakeSeerr(by_id=None, by_title={"id": 555, "mediaType": other["media_type"]})
+    assert main.process_media_item(mdb_item, mdb_seerr, dry_run=False)["status"] == "requested"
+    assert len(mdb_seerr.title_searches) == 1
+    lb_seerr = FakeSeerr(by_id=None, by_title={"id": 999, "mediaType": "movie"})
+    assert main.process_media_item(lb_item_, lb_seerr, dry_run=False)["status"] == "not_found"
+    assert lb_seerr.title_searches == []
+
+
+def test_watchlist_unresolved_items_carry_the_marker(monkeypatch):
+    attrs = {"data-item-name": "Trust (2018)", "data-film-id": "5", "data-item-slug": "trust"}
+    sb = FakeSB([], [FakeElement({}, child=FakeElement(attrs))])
+    monkeypatch.setattr(lb, "SB", sb)
+    install_http(monkeypatch, [FakeResponse(200, fixture("chernobyl"))])
+    items = lb.fetch_letterboxd_list("someone/watchlist")
+    assert items[0]["letterboxd_unresolved"] == lb.UNRESOLVED_NO_ID
+    assert "tmdb_id" not in items[0]
