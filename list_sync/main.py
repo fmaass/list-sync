@@ -257,6 +257,23 @@ def get_credentials() -> tuple:
         sys.exit(1)
 
 
+def _carry_tmdb_guard(existing_item: Dict[str, Any], item: Dict[str, Any]) -> None:
+    """Keep the Letterboxd no-title-fallback guard on a merged item whichever list came first.
+
+    The survivor's own tmdb_id came from its provider, so only the guard is carried, not id_source
+    (which also decides that the id is never used as a persistence key).
+    """
+    if item.get('id_source') == 'letterboxd' and existing_item.get('id_source') != 'letterboxd':
+        existing_item['letterboxd_guard'] = True
+
+
+def _tmdb_merge_compatible(existing_item: Dict[str, Any], item: Dict[str, Any]) -> bool:
+    """Letterboxd films merge only with movies; other providers' pairs keep the bare-id merge."""
+    if 'letterboxd' not in (existing_item.get('id_source'), item.get('id_source')):
+        return True
+    return existing_item.get('media_type') == 'movie' and item.get('media_type') == 'movie'
+
+
 def fetch_media_from_lists(list_ids: List[Dict[str, str]], is_single_list: bool = False) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
     """
     Fetch media items from all configured lists.
@@ -386,6 +403,7 @@ def fetch_media_from_lists(list_ids: List[Dict[str, str]], is_single_list: bool 
             else:
                 # Item already exists, add this list to source_lists if not already present
                 existing_item = seen_imdb_ids[imdb_id]
+                _carry_tmdb_guard(existing_item, item)
                 if '_source_lists' not in existing_item:
                     existing_item['_source_lists'] = []
                 # Check if this list is already tracked (by comparing type and id)
@@ -395,12 +413,16 @@ def fetch_media_from_lists(list_ids: List[Dict[str, str]], is_single_list: bool 
                     existing_item['_source_lists'].append(list_info)
         # Try TMDB ID as fallback
         elif tmdb_id:
-            if tmdb_id not in seen_tmdb_ids:
-                seen_tmdb_ids[tmdb_id] = item
+            # A TMDB id names a movie or a show; a Letterboxd film must not merge into a show that
+            # shares its number. Pairs without a Letterboxd item merge as before.
+            existing_item = next((seen for seen in seen_tmdb_ids.get(tmdb_id, [])
+                                  if _tmdb_merge_compatible(seen, item)), None)
+            if existing_item is None:
+                seen_tmdb_ids.setdefault(tmdb_id, []).append(item)
                 item['_source_lists'] = [list_info]
                 unique_media.append(item)
             else:
-                existing_item = seen_tmdb_ids[tmdb_id]
+                _carry_tmdb_guard(existing_item, item)
                 if '_source_lists' not in existing_item:
                     existing_item['_source_lists'] = []
                 list_key = f"{list_type}:{list_id}:{list_user_id}"
@@ -415,6 +437,7 @@ def fetch_media_from_lists(list_ids: List[Dict[str, str]], is_single_list: bool 
                 unique_media.append(item)
             else:
                 existing_item = seen_titles[title_key]
+                _carry_tmdb_guard(existing_item, item)
                 if '_source_lists' not in existing_item:
                     existing_item['_source_lists'] = []
                 list_key = f"{list_type}:{list_id}:{list_user_id}"
@@ -524,8 +547,10 @@ def process_media_item(item: Dict[str, Any], overseerr_client: OverseerrClient, 
     logging.info(f"🎬 PROCESSING: '{title}' ({year}) [{media_type}]{season_info}")
     logging.info(f"   IDs: TMDB={tmdb_id}, IMDB={imdb_id}")
     
-    # BLOCKLIST CHECK: Filter out blocked items before processing
-    if tmdb_id:
+    # BLOCKLIST CHECK: Filter out blocked items before processing. A Letterboxd-resolved id skips this
+    # (as on main, where such items had no tmdb_id); the post-resolution check covers them.
+    lb_own_id = item.get('id_source') == 'letterboxd'
+    if tmdb_id and not lb_own_id:
         from .blocklist import is_blocked
         try:
             tmdb_id_int = int(tmdb_id)
@@ -569,6 +594,8 @@ def process_media_item(item: Dict[str, Any], overseerr_client: OverseerrClient, 
         
         search_result = None
         match_method = None
+        letterboxd_id = bool(tmdb_id and (lb_own_id or item.get('letterboxd_guard')))
+        lookup_outcome = None
         
         # METHOD 1: Direct TMDB ID lookup (fastest, most reliable)
         if tmdb_id:
@@ -581,11 +608,34 @@ def process_media_item(item: Dict[str, Any], overseerr_client: OverseerrClient, 
             
             if tmdb_id_int:
                 logging.info(f"🎯 METHOD 1: Direct TMDB ID lookup (ID: {tmdb_id_int})")
-                search_result = overseerr_client.get_media_by_tmdb_id(tmdb_id_int, media_type)
+                if letterboxd_id:
+                    lookup_outcome, search_result = overseerr_client.lookup_media_by_tmdb_id(tmdb_id_int, media_type)
+                else:
+                    search_result = overseerr_client.get_media_by_tmdb_id(tmdb_id_int, media_type)
             if search_result:
                 match_method = "TMDB_ID_DIRECT"
                 logging.info(f"✅ SUCCESS: Direct TMDB ID lookup")
-        
+                if lb_own_id:
+                    # Persist as main's title path did (overseerr_id only): the untyped tmdb_id lookup in
+                    # save_sync_result could otherwise land on a row of another media type.
+                    tmdb_id = None
+
+        # A Letterboxd film page names the exact TMDB entry; if Seerr does not know that id, a title
+        # search would most likely request a different film. Nothing is saved on either branch: the
+        # item keeps whatever row and list memberships it already has.
+        if letterboxd_id and not search_result:
+            lists = [f"{l['type']}:{l['id']}" for l in get_source_lists_from_item(item, list_type, list_id)]
+            if lookup_outcome == "error":
+                logging.error(f"❌ ERROR: '{title}' ({year}) - Overseerr lookup for Letterboxd TMDB ID {tmdb_id} failed; retrying next sync")
+                result["status"] = "error"
+                result["error_message"] = f"Overseerr lookup failed for TMDB ID {tmdb_id}"
+                return result
+            logging.warning(f"⏭️  SKIPPED: '{title}' ({year}) slug={item.get('slug')} lists={lists} - TMDB ID {tmdb_id} "
+                            f"from Letterboxd not found in Overseerr; no title fallback, nothing saved")
+            result["status"] = "not_found"
+            result["error_message"] = f"TMDB ID {tmdb_id} from Letterboxd not found in Overseerr"
+            return result
+
         # METHOD 2: IMDB ID → Trakt → TMDB ID
         if not search_result and imdb_id:
             logging.info(f"🔍 METHOD 2: IMDB ID → Trakt → TMDB ID (IMDB: {imdb_id})")
@@ -791,7 +841,7 @@ def process_media_item(item: Dict[str, Any], overseerr_client: OverseerrClient, 
                 media_type = item.get('media_type', 'movie')
                 imdb_id = item.get('imdb_id')
                 year = item.get('year')
-                tmdb_id = item.get('tmdb_id')
+                tmdb_id = None if item.get('id_source') == 'letterboxd' else item.get('tmdb_id')
                 for source_list in source_lists:
                     save_sync_result(title, media_type, imdb_id, None, "error", year, tmdb_id, source_list['type'], source_list['id'])
         except Exception as save_error:

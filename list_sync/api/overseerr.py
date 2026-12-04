@@ -86,6 +86,10 @@ class OverseerrClient:
             return "1"  # Default fallback
     
     def get_media_by_tmdb_id(self, tmdb_id: int, media_type: str) -> Optional[Dict[str, Any]]:
+        """Direct lookup by TMDB ID; None for "not found" and for a failed lookup alike."""
+        return self.lookup_media_by_tmdb_id(tmdb_id, media_type)[1]
+
+    def lookup_media_by_tmdb_id(self, tmdb_id: int, media_type: str) -> Tuple[str, Optional[Dict[str, Any]]]:
         """
         Get media details directly by TMDB ID (no search needed).
         
@@ -94,7 +98,8 @@ class OverseerrClient:
             media_type (str): Media type (movie or tv)
             
         Returns:
-            Optional[Dict[str, Any]]: Media details with ID and status or None if not found
+            (outcome, media): outcome is "found", "not_found" (Overseerr answered 404) or
+            "error" (403, other HTTP error, transport failure); media is set only when found.
         """
         media_url = f"{self.overseerr_url}/api/v1/{media_type}/{tmdb_id}"
         
@@ -106,12 +111,12 @@ class OverseerrClient:
             
             if response.status_code == 404:
                 logging.info(f"❌ Overseerr API: TMDB ID {tmdb_id} not found in Overseerr")
-                return None
+                return "not_found", None
             
             if response.status_code == 403:
                 logging.error(f"❌ Overseerr API: 403 Forbidden - API key does not have permission to access /api/v1/{media_type}/{tmdb_id}")
                 logging.error(f"   Please check your API key permissions in Overseerr settings. The key needs 'Read' permission for media endpoints.")
-                return None
+                return "error", None
             
             response.raise_for_status()
             media_data = response.json()
@@ -133,7 +138,7 @@ class OverseerrClient:
             # Ensure tmdb_id is an integer (may be string from collections)
             overseerr_id = int(tmdb_id) if tmdb_id else None
             
-            return {
+            return "found", {
                 "id": overseerr_id,  # Use TMDB ID as the identifier (converted to int)
                 "mediaType": media_type,
                 "title": media_title,
@@ -142,7 +147,7 @@ class OverseerrClient:
             
         except requests.exceptions.RequestException as e:
             logging.error(f"❌ Overseerr API error for TMDB ID {tmdb_id}: {str(e)}")
-            return None
+            return "error", None
     
     def search_media(self, media_title: str, media_type: str, release_year: int = None) -> Optional[Dict[str, Any]]:
         """

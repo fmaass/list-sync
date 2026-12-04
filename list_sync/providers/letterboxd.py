@@ -4,11 +4,213 @@ Letterboxd provider for ListSync.
 
 import logging
 import re
-from typing import List, Dict, Any
+import time
+from typing import List, Dict, Any, Optional, Tuple
 
+import requests
 from seleniumbase import SB
 
 from . import register_provider, check_and_raise_if_cancelled, SyncCancelledException
+
+
+LETTERBOXD_FILM_URL = "https://letterboxd.com/film/{slug}/"
+_FILM_PAGE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+_REQUEST_TIMEOUT = 15
+_POLITE_DELAY = 1.0
+_MAX_ATTEMPTS = 4
+_BACKOFF_BASE = 2.0
+_MAX_BACKOFF = 60.0
+# TMDB ids are stable; the TTL only bounds how long a long-running container
+# keeps a negative answer after Letterboxd fixes a page.
+_TMDB_CACHE_TTL = 24 * 3600
+
+# slug -> (cached_at, (tmdb_id, media_type) or None)
+_TMDB_CACHE: Dict[str, Tuple[float, Optional[Tuple[str, str]]]] = {}
+_last_fetch_at: List[float] = [0.0]
+
+_sleep = time.sleep
+_now = time.monotonic
+
+_BODY_TAG_RE = re.compile(r"<body\b[^>]*>", re.IGNORECASE)
+_TMDB_ID_ATTR_RE = re.compile(r"""\bdata-tmdb-id=(["'])(.*?)\1""")
+_TMDB_TYPE_ATTR_RE = re.compile(r"""\bdata-tmdb-type=(["'])(.*?)\1""")
+_ANCHOR_TAG_RE = re.compile(r"<a\b[^>]*>", re.IGNORECASE)
+_TMDB_BUTTON_RE = re.compile(r"""\bdata-track-action=(["'])TMDB\1""")
+_TMDB_HREF_RE = re.compile(r"""\bhref=(["'])https?://(?:www\.)?themoviedb\.org/(movie|tv)/([0-9]+)/?\1""")
+_ANY_TMDB_TV_LINK_RE = re.compile(r"themoviedb\.org/tv/", re.IGNORECASE)
+_ANY_TMDB_LINK_RE = re.compile(r"themoviedb\.org/(?:movie|tv)/", re.IGNORECASE)
+_ASCII_ID_RE = re.compile(r"[0-9]+")
+
+
+class _TransientFetchError(Exception):
+    """The film page could not be fetched after bounded retries."""
+
+
+def _body_tmdb_attrs(html: str) -> Optional[Tuple[str, str]]:
+    # "<body" can also occur in comments or scripts; use the tag that carries the attributes.
+    for body in _BODY_TAG_RE.finditer(html):
+        id_match = _TMDB_ID_ATTR_RE.search(body.group(0))
+        type_match = _TMDB_TYPE_ATTR_RE.search(body.group(0))
+        if id_match and type_match:
+            return id_match.group(2).strip(), type_match.group(2).strip().lower()
+    return None
+
+
+def _tmdb_button(html: str) -> Optional[Tuple[str, str]]:
+    for anchor in _ANCHOR_TAG_RE.finditer(html):
+        tag = anchor.group(0)
+        if _TMDB_BUTTON_RE.search(tag):
+            href = _TMDB_HREF_RE.search(tag)
+            if href:
+                return href.group(2), href.group(3)
+    return None
+
+
+def _is_film_page(html: str) -> bool:
+    """A real film page (not a challenge or error page) carries the body attributes or a TMDB link."""
+    return _body_tmdb_attrs(html) is not None or bool(_ANY_TMDB_LINK_RE.search(html))
+
+
+def parse_tmdb_from_film_page(html: str) -> Optional[Tuple[str, str]]:
+    """
+    Read the TMDB id and media type from a Letterboxd film page.
+
+    The page's <body> carries data-tmdb-id / data-tmdb-type. For entries that
+    TMDB lists as TV, Letterboxd keeps "movie" there with an empty or stale
+    movie id while its TMDB button links /tv/<id>; such a page is treated as
+    unresolved rather than trusting either value.
+
+    Returns:
+        (tmdb_id, media_type) with media_type "movie" or "tv", or None.
+    """
+    attrs = _body_tmdb_attrs(html)
+    if attrs is None:
+        return None
+    tmdb_id, media_type = attrs
+    if not _ASCII_ID_RE.fullmatch(tmdb_id) or int(tmdb_id) <= 0 or media_type not in ("movie", "tv"):
+        return None
+
+    button = _tmdb_button(html)
+    if button is not None:
+        if button != (media_type, tmdb_id):
+            return None
+    elif _ANY_TMDB_TV_LINK_RE.search(html):
+        # The button could not be read but the page points at a TMDB TV entry.
+        return None
+    return tmdb_id, media_type
+
+
+def _retry_delay(attempt: int, response=None) -> float:
+    if response is not None:
+        retry_after = response.headers.get("Retry-After", "")
+        if retry_after.strip().isdigit():
+            return min(float(retry_after.strip()), _MAX_BACKOFF)
+    return min(_BACKOFF_BASE * (2 ** (attempt - 1)), _MAX_BACKOFF)
+
+
+def _fetch_film_page(slug: str) -> Tuple[int, Optional[str]]:
+    """
+    Fetch a film page with a polite delay and bounded retry.
+
+    Returns (status_code, html) for a 200 or a non-retryable answer (html is
+    None then). Raises _TransientFetchError when 429/5xx/request errors
+    persist past _MAX_ATTEMPTS.
+    """
+    url = LETTERBOXD_FILM_URL.format(slug=slug)
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        check_and_raise_if_cancelled()
+        wait = _POLITE_DELAY - (_now() - _last_fetch_at[0])
+        if wait > 0:
+            _sleep(wait)
+        _last_fetch_at[0] = _now()
+
+        response = None
+        try:
+            response = requests.get(url, headers=_FILM_PAGE_HEADERS, timeout=_REQUEST_TIMEOUT)
+            if response.status_code == 200:
+                return 200, response.text
+        except requests.RequestException as e:
+            response = None
+            reason = f"{type(e).__name__}: {e}"
+        else:
+            if response.status_code != 429 and response.status_code < 500:
+                logging.warning(f"Letterboxd film page {url} returned HTTP {response.status_code}")
+                return response.status_code, None
+            reason = f"HTTP {response.status_code}"
+
+        if attempt < _MAX_ATTEMPTS:
+            delay = _retry_delay(attempt, response)
+            logging.info(f"Letterboxd film page {slug}: {reason}, retry {attempt}/{_MAX_ATTEMPTS - 1} in {delay:.0f}s")
+            _sleep(delay)
+    msg = f"{reason} after {_MAX_ATTEMPTS} attempts"
+    raise _TransientFetchError(msg)
+
+
+def resolve_tmdb(slug: str) -> Optional[Tuple[str, str]]:
+    """
+    Resolve a Letterboxd film slug to (tmdb_id, media_type), cached per slug.
+
+    A "no id" answer is cached only for a 404 and for a real film page without
+    a usable id; 403/other 4xx, challenge-like pages and transient failures
+    are retried on the next sync.
+    """
+    cached = _TMDB_CACHE.get(slug)
+    if cached is not None and _now() - cached[0] < _TMDB_CACHE_TTL:
+        return cached[1]
+    try:
+        status, html = _fetch_film_page(slug)
+    except _TransientFetchError as e:
+        logging.warning(f"Letterboxd film page for '{slug}' not fetched: {e}")
+        return None
+    if status == 404:
+        _TMDB_CACHE[slug] = (_now(), None)
+        return None
+    if html is None:
+        return None
+    result = parse_tmdb_from_film_page(html)
+    if result is None and not _is_film_page(html):
+        logging.warning(f"Letterboxd page for '{slug}' does not look like a film page, not caching")
+        return None
+    _TMDB_CACHE[slug] = (_now(), result)
+    return result
+
+
+def _attach_tmdb_ids(media_items: List[Dict[str, Any]]) -> None:
+    """
+    Add tmdb_id (string) and media_type to each item from its film page.
+
+    An item whose id cannot be resolved keeps its title/year shape unchanged.
+    """
+    resolved = 0
+    for item in media_items:
+        check_and_raise_if_cancelled()
+        slug = item.get("slug")
+        if not slug:
+            logging.warning(f"Letterboxd item '{item.get('title')}' has no slug, cannot resolve TMDB id")
+            continue
+        try:
+            found = resolve_tmdb(slug)
+        except SyncCancelledException:
+            raise
+        except Exception as e:
+            # Resolution is an enrichment: it must never cost the already-fetched list.
+            logging.warning(f"TMDB id resolution failed for Letterboxd film '{slug}': {type(e).__name__}: {e}")
+            found = None
+        if not found:
+            logging.warning(f"No TMDB id resolved for Letterboxd film '{slug}', keeping title/year match")
+            continue
+        item["tmdb_id"], item["media_type"] = found
+        # Lets process_media_item refuse a title fallback when Seerr does not know this id.
+        item["id_source"] = "letterboxd"
+        resolved += 1
+    logging.info(f"Resolved TMDB ids for {resolved}/{len(media_items)} Letterboxd items")
 
 
 def _determine_media_type(title: str) -> str:
@@ -253,10 +455,12 @@ def fetch_letterboxd_list(list_id: str) -> List[Dict[str, Any]]:
                     logging.warning(f"Error checking pagination: {str(e)}")
                     # If there's an error checking pagination, assume we're done
                     break
-            
-            logging.info(f"Letterboxd list fetched successfully. Found {len(media_items)} items across {page} pages.")
-            return media_items
-    
+
+        # Outside the browser session so Chrome is not held open during the per-film fetches.
+        _attach_tmdb_ids(media_items)
+        logging.info(f"Letterboxd list fetched successfully. Found {len(media_items)} items across {page} pages.")
+        return media_items
+
     except SyncCancelledException:
         logging.warning(f"⚠️ Letterboxd list fetch cancelled by user - returning {len(media_items)} items fetched so far")
         raise
